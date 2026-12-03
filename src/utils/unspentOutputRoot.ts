@@ -25,54 +25,49 @@
   isn't there, the instance has changed, and the query runs again with the generic version.
 
   Paging (readUnspentOutputs): a paged query is read as one scan, with one query version and one node.
-  Pages are ordered by the creating transaction's `internal_id` (the order this instance stored
-  transactions in), then `output_index`, and each page asks for the outputs after the last one read
-  (outputsAfter). An output joining or leaving the set behind that position doesn't move the outputs
-  still to be read, and a newly created output has a higher `internal_id`, so it comes after it.
-  `internal_id` means something only on one instance, so every page also reads the instance's nodes, and
-  a scan that sees them change, or has to switch to the generic version, starts again from the beginning.
-  A scan is not a snapshot: if a token moves while it runs, the old output may already have been read
-  and the new one is read later, so that amount is counted twice. Only tokens with more than one page of
-  unspent outputs are affected.
+  Pages are ordered by the output's own key, `transaction_hash` then `output_index`, and each page asks
+  for the outputs after the last one read (outputsAfter). An output joining or leaving the set behind
+  that position doesn't move the outputs still to be read, and a transaction hash means the same on
+  every instance, so the position survives a change of instance. If `unspent_output` is rejected or the
+  node is gone partway, the scan starts again from the beginning with the generic version, so one scan
+  never mixes the two.
+  A scan is not a snapshot: if a token moves while it runs, its new output can land before or after the
+  position already read, so that amount can be counted twice or missed. Only tokens with more than one
+  page of unspent outputs are affected.
 */
 
 export const UNSPENT_OUTPUT_ROOT = "unspent_output"
 export const RECHECK_AFTER_MS = 5 * 60_000
 
-/**
- * Root field for every `unspent_output` document and every paged document: the instance's nodes. The
- * connection times tell two instances apart even when one was restored from the other's snapshot.
- */
-export const CHAINGRAPH_NODES_FIELD =
-  "chaingraph_nodes: node(order_by: { internal_id: asc }) { name internal_id first_connected_at latest_connection_began_at }"
+/** Root field for every `unspent_output` document: the instance's nodes, to check that the node is there. */
+export const CHAINGRAPH_NODES_FIELD = "chaingraph_nodes: node { name }"
 
 export interface ChaingraphNodesData {
   chaingraph_nodes: { name: string }[]
 }
 
-/** Where a page starts: after this output, in (`transaction.internal_id`, `output_index`) order. */
+/** Where a page starts: after this output, in (`transaction_hash`, `output_index`) order. */
 export interface OutputCursor {
-  internalId: string
+  transactionHash: string
   outputIndex: string
 }
 
 /**
  * The `where` condition for the outputs after `cursor`, passed as the `$after: output_bool_exp!` variable.
- * The first page passes `{}`: through the `transaction` relationship the condition costs something for
- * every candidate output, even when it is always true.
+ * The first page passes `{}`, no condition.
  */
 export function outputsAfter(cursor: OutputCursor | undefined): Record<string, unknown> {
   if (!cursor) return {}
   return {
     _or: [
-      { transaction: { internal_id: { _gt: cursor.internalId } } },
-      { transaction: { internal_id: { _eq: cursor.internalId } }, output_index: { _gt: cursor.outputIndex } },
+      { transaction_hash: { _gt: cursor.transactionHash } },
+      { transaction_hash: { _eq: cursor.transactionHash }, output_index: { _gt: cursor.outputIndex } },
     ],
   }
 }
 
-/** Order for paged documents, matching outputsAfter. */
-export const OUTPUT_KEY_ORDER = "[{ transaction: { internal_id: asc } }, { output_index: asc }]"
+/** Order for paged documents, matching outputsAfter: the output's own key. */
+export const OUTPUT_KEY_ORDER = "[{ transaction_hash: asc }, { output_index: asc }]"
 
 export interface ChaingraphQueryResult<Data> {
   data?: Data
@@ -234,17 +229,17 @@ function isMissingUnspentOutputRoot(error: { message: string } | undefined) {
   return !!error && error.message.includes(UNSPENT_OUTPUT_ROOT) && /not found|no such|unexpected/i.test(error.message)
 }
 
-/** A row of a paged document: it selects `transaction { internal_id }` for the cursor. */
+/** A row of a paged document: its key is the cursor. */
 export interface KeyedOutput {
+  transaction_hash: string
   output_index: string
-  transaction?: { internal_id: string } | null
 }
 
 export interface UnspentOutputsRead<Row extends KeyedOutput> {
   endpoint: string
   tokenId: string
   runQuery: ChaingraphQueryRunner
-  /** Rows per page of a paged query; without it the query is read once. A paged generic document has CHAINGRAPH_NODES_FIELD. */
+  /** Rows per page of a paged query; without it the query is read once. */
   pageSize?: number
   /** Checked between pages: a superseded scan stops and returns neither data nor error. */
   isCurrent?: () => boolean
@@ -259,10 +254,6 @@ type ScanOutcome<Row> =
   | { kind: "error", error: { message: string } }
   | { kind: "superseded" }
   | { kind: "use generic query" }
-  | { kind: "instance changed" }
-
-// A scan starts again when the instance changes under it; past this many attempts the read fails
-const MAX_SCAN_ATTEMPTS = 3
 
 /**
  * Reads all unspent outputs of a token category, through `unspent_output` when the endpoint has it, else
@@ -270,24 +261,19 @@ const MAX_SCAN_ATTEMPTS = 3
  */
 export async function readUnspentOutputs<Row extends KeyedOutput>(read: UnspentOutputsRead<Row>): Promise<ChaingraphQueryResult<{ output: Row[] }>> {
   const { endpoint, tokenId, runQuery, pageSize, isCurrent = () => true } = read
-  let mayUseRoot = true
-  for (let attempt = 1; attempt <= MAX_SCAN_ATTEMPTS; attempt++) {
-    const entry = checkCapabilities(endpoint, runQuery)
-    const capabilities = await entry.capabilities
-    const nodeName = mayUseRoot && capabilities.hasUnspentOutputRoot
-      ? await findNodeName(entry, tokenId, capabilities.nodeNames, runQuery)
-      : undefined
-    const outcome = await scan(read, entry, nodeName, pageSize, isCurrent)
-    switch (outcome.kind) {
-      case "rows": return { data: { output: outcome.rows } }
-      case "error": return { error: outcome.error }
-      case "superseded": return {}
-      // The rest of this read uses the generic version, even if a new check says otherwise
-      case "use generic query": mayUseRoot = false; break
-      case "instance changed": break
-    }
+  const entry = checkCapabilities(endpoint, runQuery)
+  const capabilities = await entry.capabilities
+  const nodeName = capabilities.hasUnspentOutputRoot
+    ? await findNodeName(entry, tokenId, capabilities.nodeNames, runQuery)
+    : undefined
+  let outcome = nodeName ? await scan(read, entry, nodeName, pageSize, isCurrent) : undefined
+  // Without the root, or when it can't be used partway: the whole scan, from the start, with the generic version
+  if (!outcome || outcome.kind === "use generic query") outcome = await scan(read, entry, undefined, pageSize, isCurrent)
+  switch (outcome.kind) {
+    case "rows": return { data: { output: outcome.rows } }
+    case "error": return { error: outcome.error }
+    default: return {}
   }
-  return { error: { message: `the Chaingraph instance at ${endpoint} changed during each of ${MAX_SCAN_ATTEMPTS} reads` } }
 }
 
 async function scan<Row extends KeyedOutput>(
@@ -302,7 +288,6 @@ async function scan<Row extends KeyedOutput>(
   const forgetCheck = () => { if (capabilitiesByEndpoint.get(endpoint) === entry) capabilitiesByEndpoint.delete(endpoint) }
   let rows: Row[] = []
   let cursor: OutputCursor | undefined
-  let instanceNodes: string | undefined
   for (;;) {
     if (cursor && !isCurrent()) return { kind: "superseded" }
     const result = nodeName ? await read.readWithRoot(nodeName, cursor) : await read.readWithoutRoot(cursor)
@@ -316,24 +301,15 @@ async function scan<Row extends KeyedOutput>(
       if (!nodeName) forgetCheck()
       return { kind: "error", error: result.error ?? { message: "no data received" } }
     }
-    const nodes = result.data.chaingraph_nodes
-    if (nodeName && !nodes?.some(node => node.name === nodeName)) {
+    if (nodeName && !result.data.chaingraph_nodes?.some(node => node.name === nodeName)) {
       // The instance behind the URL doesn't have this node (its rows would all be missing)
       console.warn(`${endpoint} has no node ${nodeName}; using the generic query.`)
       forgetCheck()
       return { kind: "use generic query" }
     }
-    const pageInstanceNodes = JSON.stringify(nodes)
-    if (instanceNodes !== undefined && pageInstanceNodes !== instanceNodes) {
-      console.warn(`The Chaingraph instance at ${endpoint} changed while reading; reading again from the start.`)
-      forgetCheck()
-      return { kind: "instance changed" }
-    }
-    instanceNodes = pageInstanceNodes
     rows = rows.concat(result.data.output)
     const lastRow = result.data.output.at(-1)
     if (pageSize === undefined || result.data.output.length < pageSize || !lastRow) return { kind: "rows", rows }
-    if (!lastRow.transaction) return { kind: "error", error: { message: "a paged row has no transaction internal_id" } }
-    cursor = { internalId: lastRow.transaction.internal_id, outputIndex: lastRow.output_index }
+    cursor = { transactionHash: lastRow.transaction_hash, outputIndex: lastRow.output_index }
   }
 }
