@@ -9,15 +9,13 @@ const chaingraphClient = new ChaingraphClient(CHAINGRAPH_URL);
 const runQuery: ChaingraphQueryRunner = async (document, variables) =>
   await chaingraphClient.query(document, variables)
 
-// Result shape shared by the generic `output` queries and their `unspent_output` versions below;
-// the paged holder query also selects `transaction { internal_id }` for its cursor
+// Result shape shared by the generic `output` queries and their `unspent_output` versions below
 export interface UnspentTokenOutput {
   transaction_hash: string
   output_index: string
   locking_bytecode: string
   fungible_token_amount: string | null
   nonfungible_token_capability: "none" | "mutable" | "minting" | null
-  transaction?: { internal_id: string } | null
 }
 
 interface UnspentTokenOutputs {
@@ -52,9 +50,6 @@ const queryTotalSupplyFromUnspentOutputs = `query TotalSupplyFTUnspent (
       locking_bytecode
       fungible_token_amount
       nonfungible_token_capability
-      transaction {
-        internal_id
-      }
     }
   }`
 
@@ -112,21 +107,15 @@ export async function queryGenesisInfo(tokenId:string){
  * (see "Paging" in unspentOutputRoot.ts). Stops early, without data, once `isCurrent()` turns false.
  */
 export async function queryAllTokenHolders(tokenId:string, isCurrent?: () => boolean){
-  // chaingraph_nodes and the order are CHAINGRAPH_NODES_FIELD and OUTPUT_KEY_ORDER, written out for the types
+  // The order is OUTPUT_KEY_ORDER, written out for the types
   const queryReqTotalSupply = graphql(`query TotalSupplyFT (
     $limit: Int,
     $after: output_bool_exp!,
     $tokenId: bytea
   ) {
-      chaingraph_nodes: node(order_by: { internal_id: asc }) {
-        name
-        internal_id
-        first_connected_at
-        latest_connection_began_at
-      }
       output(
         limit: $limit
-        order_by: [{ transaction: { internal_id: asc } }, { output_index: asc }]
+        order_by: [{ transaction_hash: asc }, { output_index: asc }]
         where: {
           _and: [$after]
           token_category: { _eq: $tokenId }
@@ -149,9 +138,6 @@ export async function queryAllTokenHolders(tokenId:string, isCurrent?: () => boo
         locking_bytecode
         fungible_token_amount
         nonfungible_token_capability
-        transaction {
-          internal_id
-        }
       }
     }`);
   const variables = { tokenId: `\\x${tokenId}`, limit: HOLDER_PAGE_SIZE }
