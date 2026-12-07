@@ -9,9 +9,8 @@ const tokenOutput = {
   locking_bytecode: "\\x76a914",
   fungible_token_amount: "100",
   nonfungible_token_capability: null,
-  transaction: { internal_id: "42" },
 }
-const chaingraphNodes = [{ name: "bchn-mainnet", internal_id: "1", first_connected_at: "2026-01-01T00:00:00", latest_connection_began_at: "2026-11-01T00:00:00" }]
+const chaingraphNodes = [{ name: "bchn-mainnet" }]
 
 interface GraphqlRequest {
   query: string
@@ -65,7 +64,7 @@ describe("unspent output queries", () => {
     expect(holders?.query).toContain("output: unspent_output(")
     expect(holders?.variables).toEqual({ tokenId: `\\x${tokenId}`, limit: 5000, after: {}, node: "bchn-mainnet" })
     expect(issuing?.query).toContain("IssuingUtxosUnspent")
-    expect(issuing?.query).toContain("chaingraph_nodes: node(")
+    expect(issuing?.query).toContain("chaingraph_nodes: node")
   })
 
   it("send the generic query when the instance doesn't have unspent_output", async () => {
@@ -81,7 +80,7 @@ describe("unspent output queries", () => {
 
   it.each([true, false])("page the holder query in key order after the last output read (unspent_output: %s)", async hasRoot => {
     const fullPage = Array.from({ length: 5000 }, (_, index) => ({ ...tokenOutput, output_index: String(index) }))
-    const lastPage = [{ ...tokenOutput, transaction: { internal_id: "43" } }]
+    const lastPage = [{ ...tokenOutput, transaction_hash: "\\x02" }]
     const requests = mockChaingraph({ hasRoot, pages: [fullPage, lastPage] })
 
     const result = await queryAllTokenHolders(tokenId)
@@ -89,14 +88,14 @@ describe("unspent output queries", () => {
     expect(result?.output).toHaveLength(5001)
     const holderRequests = requests.filter(request => request.query.includes("query TotalSupplyFT"))
     for (const request of holderRequests) {
-      expect(request.query.replace(/\s+/g, " ")).toContain("order_by: [{transaction: {internal_id: asc}}, {output_index: asc}]")
-      expect(request.query).toContain("chaingraph_nodes: node(")
+      expect(request.query.replace(/\s+/g, " ")).toContain("order_by: [{transaction_hash: asc}, {output_index: asc}]")
+      expect(request.query).not.toContain("internal_id")
     }
     expect(holderRequests.map(request => request.variables.after)).toEqual([
       {},
       { _or: [
-        { transaction: { internal_id: { _gt: "42" } } },
-        { transaction: { internal_id: { _eq: "42" } }, output_index: { _gt: "4999" } },
+        { transaction_hash: { _gt: "\\x01" } },
+        { transaction_hash: { _eq: "\\x01" }, output_index: { _gt: "4999" } },
       ] },
     ])
   })

@@ -57,8 +57,8 @@ function fakeInstance(instance: FakeInstance) {
   return { runQuery, requests }
 }
 
-const rootRow = { output_index: "0", source: "unspent_output" }
-const genericRow = { output_index: "0", source: "output" }
+const rootRow = { transaction_hash: "\\x01", output_index: "0", source: "unspent_output" }
+const genericRow = { transaction_hash: "\\x01", output_index: "0", source: "output" }
 const fromRoot = { data: { output: [rootRow] } }
 const fromGeneric = { data: { output: [genericRow] } }
 type Row = typeof rootRow
@@ -266,36 +266,31 @@ describe("readUnspentOutputs", () => {
   })
 })
 
-// A paged fake: outputs keyed by (internal_id, output_index), served in key order after a cursor, two per page
+// A paged fake: outputs keyed by (transaction_hash, output_index), served in key order after a cursor, two per page
 interface FakeOutput extends KeyedOutput {
-  transaction: { internal_id: string }
   label: string
 }
 
-function fakeOutput(internalId: number, outputIndex: number): FakeOutput {
-  return { output_index: String(outputIndex), transaction: { internal_id: String(internalId) }, label: `${internalId}:${outputIndex}` }
+// `hash` is one byte in hex, so the hashes sort as strings the way the server sorts the bytes
+function fakeOutput(hash: string, outputIndex: number): FakeOutput {
+  return { transaction_hash: `\\x${hash}`, output_index: String(outputIndex), label: `${hash}:${outputIndex}` }
 }
 
 function pagedServer(outputs: FakeOutput[], nodeNames = ["bchn-mainnet"]) {
   const state = { outputs, nodeNames }
-  const key = (output: FakeOutput) => [BigInt(output.transaction.internal_id), BigInt(output.output_index)] as const
-  const isAfter = (output: FakeOutput, cursor: OutputCursor | undefined) => {
-    if (!cursor) return true
-    const [internalId, outputIndex] = key(output)
-    return internalId > BigInt(cursor.internalId) || (internalId === BigInt(cursor.internalId) && outputIndex > BigInt(cursor.outputIndex))
-  }
-  const page = (after: OutputCursor | undefined) => {
-    const sorted = [...state.outputs].sort((a, b) => {
-      const [aId, aIndex] = key(a), [bId, bIndex] = key(b)
-      return aId === bId ? Number(aIndex - bIndex) : Number(aId - bId)
-    })
-    return {
-      data: {
-        output: sorted.filter(output => isAfter(output, after)).slice(0, 2),
-        chaingraph_nodes: state.nodeNames.map(name => ({ name })),
-      },
-    }
-  }
+  const compare = (a: FakeOutput, b: FakeOutput) =>
+    a.transaction_hash === b.transaction_hash
+      ? Number(a.output_index) - Number(b.output_index)
+      : a.transaction_hash < b.transaction_hash ? -1 : 1
+  const isAfter = (output: FakeOutput, cursor: OutputCursor | undefined) =>
+    !cursor || output.transaction_hash > cursor.transactionHash ||
+    (output.transaction_hash === cursor.transactionHash && Number(output.output_index) > Number(cursor.outputIndex))
+  const page = (after: OutputCursor | undefined) => ({
+    data: {
+      output: [...state.outputs].sort(compare).filter(output => isAfter(output, after)).slice(0, 2),
+      chaingraph_nodes: state.nodeNames.map(name => ({ name })),
+    },
+  })
   return { state, page }
 }
 
@@ -304,30 +299,29 @@ const labels = (result: ChaingraphQueryResult<{ output: FakeOutput[] }>) => resu
 describe("readUnspentOutputs paging", () => {
   it("asks each page for the outputs after the last one read", async () => {
     const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(5, 1), fakeOutput(7, 0), fakeOutput(9, 2), fakeOutput(9, 3)])
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("05", 1), fakeOutput("07", 0), fakeOutput("09", 2), fakeOutput("09", 3)])
     const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => Promise.resolve(server.page(after)))
     const readWithoutRoot = vi.fn((after: OutputCursor | undefined) => Promise.resolve(server.page(after)))
 
     const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
 
-    expect(labels(result)).toEqual(["5:0", "5:1", "7:0", "9:2", "9:3"])
+    expect(labels(result)).toEqual(["05:0", "05:1", "07:0", "09:2", "09:3"])
     expect(readWithRoot.mock.calls.map(([, after]) => after)).toEqual([
       undefined,
-      { internalId: "5", outputIndex: "1" },
-      { internalId: "9", outputIndex: "2" },
+      { transactionHash: "\\x05", outputIndex: "1" },
+      { transactionHash: "\\x09", outputIndex: "2" },
     ])
     expect(readWithoutRoot).not.toHaveBeenCalled()
   })
 
-  it("neither repeats nor skips outputs when earlier outputs join or leave the set during the scan", async () => {
+  it("neither repeats nor skips unchanged outputs when others join or leave the set during the scan", async () => {
     const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(6, 0), fakeOutput(7, 0), fakeOutput(8, 0), fakeOutput(9, 0)])
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("07", 0), fakeOutput("08", 0), fakeOutput("09", 0)])
     const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => {
       const answer = server.page(after)
       if (!after) {
-        // After the first page: an output already read is spent, an older transaction's output joins
-        // behind the cursor, and a new transaction creates an output (a higher internal_id)
-        server.state.outputs = [fakeOutput(1, 0), ...server.state.outputs.filter(output => output.label !== "5:0"), fakeOutput(10, 0)]
+        // After the first page: an output already read is spent, one joins before the cursor and one after it
+        server.state.outputs = [fakeOutput("01", 0), ...server.state.outputs.filter(output => output.label !== "05:0"), fakeOutput("0a", 0)]
       }
       return Promise.resolve(answer)
     })
@@ -335,26 +329,42 @@ describe("readUnspentOutputs paging", () => {
 
     const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
 
-    // The unchanged outputs come once each; the spent one stays as read, the one behind the cursor is not read
-    expect(labels(result)).toEqual(["5:0", "6:0", "7:0", "8:0", "9:0", "10:0"])
+    // The unchanged outputs come once each; the spent one stays as read, the one before the cursor isn't read
+    expect(labels(result)).toEqual(["05:0", "06:0", "07:0", "08:0", "09:0", "0a:0"])
+  })
+
+  it("misses a token that moves during the scan to an output before the cursor (a scan is not a snapshot)", async () => {
+    const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("08", 0)])
+    const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => {
+      const answer = server.page(after)
+      // After the first page, 08:0 (not read yet) is spent into a new output 02:0 (before the cursor)
+      if (!after) server.state.outputs = [fakeOutput("02", 0), fakeOutput("05", 0), fakeOutput("06", 0)]
+      return Promise.resolve(answer)
+    })
+    const readWithoutRoot = vi.fn(() => Promise.resolve({}))
+
+    const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
+
+    expect(labels(result)).toEqual(["05:0", "06:0"])
   })
 
   it("starts again from the beginning with the generic query when unspent_output is rejected partway", async () => {
     const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(6, 0), fakeOutput(7, 0)])
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("07", 0)])
     const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) =>
       Promise.resolve(after ? { error: missingRootError } : server.page(after)))
     const readWithoutRoot = vi.fn((after: OutputCursor | undefined) => Promise.resolve(server.page(after)))
 
     const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
 
-    expect(labels(result)).toEqual(["5:0", "6:0", "7:0"])
-    expect(readWithoutRoot.mock.calls.map(([after]) => after)).toEqual([undefined, { internalId: "6", outputIndex: "0" }])
+    expect(labels(result)).toEqual(["05:0", "06:0", "07:0"])
+    expect(readWithoutRoot.mock.calls.map(([after]) => after)).toEqual([undefined, { transactionHash: "\\x06", outputIndex: "0" }])
   })
 
   it("starts again with the generic query when the node is gone partway", async () => {
     const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(6, 0), fakeOutput(7, 0)])
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("07", 0)])
     const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => {
       const answer = server.page(after)
       server.state.nodeNames = ["mainnet"]
@@ -364,40 +374,31 @@ describe("readUnspentOutputs paging", () => {
 
     const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
 
-    expect(labels(result)).toEqual(["5:0", "6:0", "7:0"])
+    expect(labels(result)).toEqual(["05:0", "06:0", "07:0"])
     expect(readWithRoot).toHaveBeenCalledTimes(2)
     expect(readWithoutRoot.mock.calls[0]).toEqual([undefined])
   })
 
-  it("starts again from the beginning when the instance changes partway, and gives up if it keeps changing", async () => {
-    const { runQuery } = fakeInstance({ hasRoot: false, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(6, 0), fakeOutput(7, 0)])
-    let instanceChanges = 1
-    const readWithoutRoot = vi.fn((after: OutputCursor | undefined) => {
+  it("keeps going when the instance's nodes change but the node is still there", async () => {
+    const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("07", 0)])
+    const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => {
       const answer = server.page(after)
-      if (after && instanceChanges > 0) {
-        instanceChanges -= 1
-        answer.data.chaingraph_nodes = [{ name: "bchn-mainnet (another instance)" }]
-      }
+      server.state.nodeNames = ["bchn-mainnet", "bchn-chipnet"]
       return Promise.resolve(answer)
     })
-    const readWithRoot = vi.fn(() => Promise.resolve({}))
+    const readWithoutRoot = vi.fn(() => Promise.resolve({}))
 
     const result = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
-    expect(labels(result)).toEqual(["5:0", "6:0", "7:0"])
-    expect(readWithoutRoot.mock.calls.map(([after]) => after)).toEqual([
-      undefined, { internalId: "6", outputIndex: "0" },
-      undefined, { internalId: "6", outputIndex: "0" },
-    ])
 
-    instanceChanges = Infinity
-    const keepsChanging = await readUnspentOutputs({ endpoint, tokenId, runQuery, pageSize: 2, readWithRoot, readWithoutRoot })
-    expect(keepsChanging.error?.message).toContain("changed")
+    expect(labels(result)).toEqual(["05:0", "06:0", "07:0"])
+    expect(readWithRoot).toHaveBeenCalledTimes(2)
+    expect(readWithoutRoot).not.toHaveBeenCalled()
   })
 
   it("stops between pages once the search is superseded", async () => {
     const { runQuery } = fakeInstance({ hasRoot: true, nodeNames: ["bchn-mainnet"] })
-    const server = pagedServer([fakeOutput(5, 0), fakeOutput(6, 0), fakeOutput(7, 0)])
+    const server = pagedServer([fakeOutput("05", 0), fakeOutput("06", 0), fakeOutput("07", 0)])
     const readWithRoot = vi.fn((_nodeName: string, after: OutputCursor | undefined) => Promise.resolve(server.page(after)))
     const readWithoutRoot = vi.fn(() => Promise.resolve({}))
 
